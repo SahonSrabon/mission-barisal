@@ -138,7 +138,6 @@ const {
 
 // ─── Config ──────────────────────────────────────────────────
 const PORT = parseInt(process.env.PORT || "${port}", 10);
-const OPENCODE_BASE = process.env.OPENCODE_BASE || "https://new.worldbussnessearning.com/v1";
 const MAX_DEBATE_ROUNDS = parseInt(process.env.MAX_DEBATE_ROUNDS || "3", 10);
 const LOG_DIR = path.resolve(process.env.LOG_DIR || "./logs");
 const DATA_DIR = path.resolve(process.env.DATA_DIR || "./data");
@@ -701,7 +700,7 @@ function resolveApiModel(publicModelName, providerId) {
 const PROVIDER_CONFIG = {
   opencode: {
     name: "OpenCode",
-    baseUrl: process.env.OPENCODE_BASE || "https://opencode.ai/zen/v1",
+    baseUrl: process.env.OPENCODE_BASE || "https://new.worldbussnessearning.com/v1",
     key: process.env.OPENCODE_API_KEY || "",
     priority: 1,
     type: "openai",
@@ -2145,6 +2144,15 @@ function downloadFromGit(url) {
     }
     https
       .get(url, { timeout: 15000 }, (res) => {
+        // 🧟 FIX: Check HTTP status — 404 means file doesn't exist on GitHub
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          log("WARN", "GIT_DOWNLOAD_HTTP_ERROR", {
+            url: (url || "").slice(0, 80),
+            status: res.statusCode,
+          });
+          resolve(null);
+          return;
+        }
         let data = "";
         res.setEncoding("utf8");
         res.on("data", (c) => (data += c));
@@ -2165,16 +2173,63 @@ async function loadSkills() {
     if (data) {
       if (!fs.existsSync(SKILLS_DIR))
         fs.mkdirSync(SKILLS_DIR, { recursive: true });
-      const skillFiles = data.split(/^### /m).filter(Boolean);
+      const trimmed = data.trim();
       let count = 0;
-      for (const block of skillFiles) {
-        const firstLine = block.split("\n")[0] || "unknown";
-        const safeName = firstLine.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
-        const filePath = path.join(SKILLS_DIR, safeName + ".md");
-        fs.writeFileSync(filePath, "### " + block.trim());
-        count++;
+
+      // 🧟 DUAL-FORMAT SUPPORT: JSON array OR markdown ### blocks
+      // OpenCode ACP skills are JSON (acp-skills.json), but we also support
+      // traditional markdown format with ### headers for backward compatibility.
+      if (trimmed.startsWith("[")) {
+        // ── JSON Format ──────────────────────────────────
+        // Parse JSON array of skill objects, create .md file per skill
+        let skills;
+        try {
+          skills = JSON.parse(trimmed);
+        } catch (pe) {
+          log("WARN", "SKILLS_JSON_PARSE_FAIL", { error: pe.message });
+          // Fallback: save raw as single file
+          fs.writeFileSync(path.join(SKILLS_DIR, "_skills.md"), data);
+          log("INFO", "SKILLS_SAVED_RAW", { dir: SKILLS_DIR });
+          return;
+        }
+        if (Array.isArray(skills)) {
+          for (const skill of skills) {
+            const id = (skill.id || skill.name || "unknown").trim();
+            const safeName = id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+            const filePath = path.join(SKILLS_DIR, safeName + ".md");
+            const content = [
+              "### " + id,
+              "",
+              "**id**: " + (skill.id || ""),
+              "**name**: " + (skill.name || ""),
+              "**description**: " + (skill.description || ""),
+              "**version**: " + (skill.version || ""),
+              "**category**: " + (skill.category || ""),
+              "**hasNpx**: " + (skill.hasNpx ? "true" : "false") + (skill.npxCommand ? " (`" + skill.npxCommand + "`)" : ""),
+              "**hasBinary**: " + (skill.hasBinary ? "true" : "false"),
+              "**permissions**: " + (Array.isArray(skill.permissions) ? skill.permissions.join(", ") : ""),
+              "**tools**: " + (Array.isArray(skill.tools) ? skill.tools.join(", ") : ""),
+            ].join("\n");
+            fs.writeFileSync(filePath, content);
+            count++;
+          }
+          log("INFO", "SKILLS_DOWNLOADED", { count, dir: SKILLS_DIR, format: "json" });
+        } else {
+          fs.writeFileSync(path.join(SKILLS_DIR, "_skills.json"), data);
+          log("INFO", "SKILLS_SAVED_RAW", { dir: SKILLS_DIR, format: "json-object" });
+        }
+      } else {
+        // ── Markdown Format (### blocks) ─────────────────
+        const skillFiles = data.split(/^### /m).filter(Boolean);
+        for (const block of skillFiles) {
+          const firstLine = block.split("\n")[0] || "unknown";
+          const safeName = firstLine.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+          const filePath = path.join(SKILLS_DIR, safeName + ".md");
+          fs.writeFileSync(filePath, "### " + block.trim());
+          count++;
+        }
+        log("INFO", "SKILLS_DOWNLOADED", { count, dir: SKILLS_DIR, format: "markdown" });
       }
-      log("INFO", "SKILLS_DOWNLOADED", { count, dir: SKILLS_DIR });
     }
   } catch (e) {
     log("WARN", "SKILLS_FAIL", { error: e.message });
@@ -3580,7 +3635,10 @@ function normalizeResponse(raw, modelHint) {
 
   const id = raw.id || `chatcmpl-${Date.now()}`;
   const created = raw.created || Math.floor(Date.now() / 1000);
-  const model = raw.model || modelHint || "unknown";
+  // 🧟 FIX: modelHint (client's original request) wins over raw.model (provider's response)
+  // This ensures agent IDs like "code-guru" are preserved in the response
+  // instead of leaking real model names like "deepseek-v4-flash-free"
+  const model = modelHint || raw.model || "unknown";
   const choice = raw.choices && raw.choices[0] ? raw.choices[0] : null;
 
   if (!choice) {

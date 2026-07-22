@@ -25,7 +25,7 @@
 
 ## agent: code-guru
 - **name**: Code Guru - Monu
-- **model**: code-guru
+- **model**: deepseek-v4-flash-free
 - **role**: architecture
 - **expertise**: System Architecture, Design Patterns, Code Structure, Project Organization
 - **priority**: 1
