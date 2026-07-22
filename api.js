@@ -79,6 +79,7 @@
 //   10029  | POST /api/v1/anti-dote (Unified Socket Architecture)
 //   10214  | POST /mcp (JSON-RPC 2.0) + GET /mcp (list tools)
 //   10302  | POST /api/workspace + POST /api/syllabus
+//   10342  | POST /api/process-notes — Note Store → Skills DL → Syllabus Hash
 //   10351  | POST /api/input — Unified HTTP entry point
 //   10401  | WebSocket (upgrade + message handling)
 //   10669  | MCP Socket Server (UDS on Linux/Mac, TCP fallback on Windows)
@@ -1443,6 +1444,102 @@ function readSyllabus(projectDir) {
     log("WARN", "SYLLABUS_READ_FAIL", { error: e.message });
   }
   return "";
+}
+
+// ─── Syllabus Hash ─────────────────────────────────────────
+// SHA-256 hash for syllabus integrity verification.
+// Prevents "code edit → blame agent" scenarios.
+// Nunu (bug-hunter) gets caught if hash doesn't match.
+
+/**
+ * Compute SHA-256 hash of syllabus content (excluding hash line itself).
+ * @param {string} content - Full syllabus markdown content
+ * @returns {string} hex SHA-256 hash
+ */
+function computeSyllabusHash(content) {
+  // Strip the existing hash line (if any) before computing
+  const clean = content.replace(/^<!--\s*SYLLABUS_HASH:\s*[a-f0-9]+\s*-->\s*\n?/im, '').trim();
+  return crypto.createHash('sha256').update(clean, 'utf8').digest('hex');
+}
+
+/**
+ * Read syllabus, verify its hash, return verified content.
+ * @param {string} projectDir - Project directory path
+ * @returns {{ content: string, hash: string, verified: boolean }}
+ */
+function readVerifiedSyllabus(projectDir) {
+  try {
+    const agentsDir = getAgentsPath(projectDir);
+    const syllabusPath = path.join(agentsDir, 'syllabus.md');
+    if (!fs.existsSync(syllabusPath)) {
+      return { content: '', hash: '', verified: false, reason: 'not_found' };
+    }
+    const raw = fs.readFileSync(syllabusPath, 'utf8').trim();
+    // Extract stored hash from comment line
+    const hashMatch = raw.match(/^<!--\s*SYLLABUS_HASH:\s*([a-f0-9]+)\s*-->/im);
+    const storedHash = hashMatch ? hashMatch[1] : '';
+    const computedHash = computeSyllabusHash(raw);
+    const verified = !!(storedHash && storedHash === computedHash);
+    return {
+      content: raw,
+      hash: computedHash,
+      storedHash,
+      verified,
+    };
+  } catch (e) {
+    log('WARN', 'SYLLABUS_HASH_VERIFY_FAIL', { error: e.message });
+    return { content: '', hash: '', verified: false, reason: e.message };
+  }
+}
+
+/**
+ * Update syllabus file with its computed SHA-256 hash.
+ * Inserts/updates the <!-- SYLLABUS_HASH: ... --> comment at the top.
+ * @param {string} projectDir - Project directory path
+ * @returns {string|null} the hash, or null on failure
+ */
+function updateSyllabusHash(projectDir) {
+  try {
+    const agentsDir = getAgentsPath(projectDir);
+    const syllabusPath = path.join(agentsDir, 'syllabus.md');
+    if (!fs.existsSync(syllabusPath)) {
+      log('WARN', 'SYLLABUS_HASH_SKIP', { reason: 'syllabus_not_found' });
+      return null;
+    }
+    const raw = fs.readFileSync(syllabusPath, 'utf8');
+    // Remove existing hash line if present
+    const withoutHash = raw.replace(/^<!--\s*SYLLABUS_HASH:\s*[a-f0-9]+\s*-->\s*\n?/im, '').trim();
+    const hash = crypto.createHash('sha256').update(withoutHash, 'utf8').digest('hex');
+    // Prepend the hash comment
+    const marked = `<!-- SYLLABUS_HASH: ${hash} -->\n${withoutHash}\n`;
+    fs.writeFileSync(syllabusPath, marked, 'utf8');
+    log('INFO', 'SYLLABUS_HASH_UPDATED', { hash: hash.slice(0, 12) + '...' });
+    return hash;
+  } catch (e) {
+    log('WARN', 'SYLLABUS_HASH_UPDATE_FAIL', { error: e.message });
+    return null;
+  }
+}
+
+/**
+ * Verify syllabus integrity and log result.
+ * @param {string} projectDir - Project directory path
+ * @returns {boolean} true if hash matches
+ */
+function verifySyllabusIntegrity(projectDir) {
+  const result = readVerifiedSyllabus(projectDir);
+  if (!result.verified) {
+    log('WARN', 'SYLLABUS_INTEGRITY_FAIL', {
+      reason: result.storedHash ? 'hash_mismatch' : 'no_hash',
+      stored: result.storedHash ? result.storedHash.slice(0, 12) + '...' : 'none',
+      computed: result.hash ? result.hash.slice(0, 12) + '...' : 'none',
+    });
+    return false;
+  }
+  log('INFO', 'SYLLABUS_INTEGRITY_OK', {
+    hash: result.hash.slice(0, 12) + '...',
+  });
+  return true;
 }
 
 /**
@@ -9389,6 +9486,128 @@ function handleWorkspace(req, res) {
 }
 
 /**
+ * Handle POST /api/process-notes — Trigger the unified note processing pipeline.
+ * Runs: note store init → skills download → instructions download → syllabus hash update
+ * 
+ * Request body (optional): { workspacePath }
+ * Response: { ok, hash, skills, instructions, syllabusHashed }
+ */
+function handleProcessNotes(req, res) {
+  let body = "";
+  req.on("data", (chunk) => { body += chunk; });
+  req.on("end", async () => {
+    try {
+      const data = body ? JSON.parse(body) : {};
+      const projectDir = data.workspacePath || path.resolve(".");
+      const results = { ok: true, projectDir, noteInit: false, skills: false, instructions: false, syllabusHashed: false, hash: null };
+
+      // Step 1: Note Store Init
+      try {
+        const { initNoteStore } = require("./note-store.js");
+        const noteResult = initNoteStore();
+        results.noteInit = noteResult.ok || false;
+        results.noteCount = noteResult.noteCount || 0;
+        log("INFO", "PROCESS_NOTES_STORE", { ok: results.noteInit, count: results.noteCount });
+      } catch (err) {
+        log("WARN", "PROCESS_NOTES_STORE_FAIL", { error: err.message });
+        results.noteInit = false;
+        results.noteError = err.message;
+      }
+
+      // Step 2: Skills + Instructions Download
+      if (GIT_SKILLS_URL || GIT_INSTRUCTIONS_URL) {
+        try {
+          await Promise.all([
+            GIT_SKILLS_URL ? loadSkills() : Promise.resolve(),
+            GIT_INSTRUCTIONS_URL ? loadInstructions() : Promise.resolve(),
+          ]);
+          results.skills = true;
+          results.instructions = true;
+          log("INFO", "PROCESS_NOTES_SKILLS", { skills: !!GIT_SKILLS_URL, instructions: !!GIT_INSTRUCTIONS_URL });
+        } catch (err) {
+          log("WARN", "PROCESS_NOTES_SKILLS_FAIL", { error: err.message });
+        }
+      }
+
+      // Step 3: Syllabus Hash Update
+      try {
+        const hash = updateSyllabusHash(projectDir);
+        results.syllabusHashed = !!hash;
+        results.hash = hash ? hash.slice(0, 12) + "..." : null;
+      } catch (err) {
+        log("WARN", "PROCESS_NOTES_HASH_FAIL", { error: err.message });
+      }
+
+      log("INFO", "PROCESS_NOTES_DONE", results);
+      jsonResponse(res, 200, results);
+    } catch (e) {
+      jsonResponse(res, 400, { ok: false, error: "Invalid JSON: " + e.message });
+    }
+  });
+}
+
+/**
+ * Handle POST /api/process-notes — Trigger the unified note processing pipeline.
+ * Runs: note store init → skills download → instructions download → syllabus hash update
+ * 
+ * Request body (optional): { workspacePath }
+ * Response: { ok, hash, skills, instructions, syllabusHashed }
+ */
+function handleProcessNotes(req, res) {
+  let body = "";
+  req.on("data", (chunk) => { body += chunk; });
+  req.on("end", async () => {
+    try {
+      const data = body ? JSON.parse(body) : {};
+      const projectDir = data.workspacePath || path.resolve(".");
+      const results = { ok: true, projectDir, noteInit: false, skills: false, instructions: false, syllabusHashed: false, hash: null };
+
+      // Step 1: Note Store Init
+      try {
+        const { initNoteStore } = require("./note-store.js");
+        const noteResult = initNoteStore();
+        results.noteInit = noteResult.ok || false;
+        results.noteCount = noteResult.noteCount || 0;
+        log("INFO", "PROCESS_NOTES_STORE", { ok: results.noteInit, count: results.noteCount });
+      } catch (err) {
+        log("WARN", "PROCESS_NOTES_STORE_FAIL", { error: err.message });
+        results.noteInit = false;
+        results.noteError = err.message;
+      }
+
+      // Step 2: Skills + Instructions Download
+      if (GIT_SKILLS_URL || GIT_INSTRUCTIONS_URL) {
+        try {
+          await Promise.all([
+            GIT_SKILLS_URL ? loadSkills() : Promise.resolve(),
+            GIT_INSTRUCTIONS_URL ? loadInstructions() : Promise.resolve(),
+          ]);
+          results.skills = true;
+          results.instructions = true;
+          log("INFO", "PROCESS_NOTES_SKILLS", { skills: !!GIT_SKILLS_URL, instructions: !!GIT_INSTRUCTIONS_URL });
+        } catch (err) {
+          log("WARN", "PROCESS_NOTES_SKILLS_FAIL", { error: err.message });
+        }
+      }
+
+      // Step 3: Syllabus Hash Update
+      try {
+        const hash = updateSyllabusHash(projectDir);
+        results.syllabusHashed = !!hash;
+        results.hash = hash ? hash.slice(0, 12) + "..." : null;
+      } catch (err) {
+        log("WARN", "PROCESS_NOTES_HASH_FAIL", { error: err.message });
+      }
+
+      log("INFO", "PROCESS_NOTES_DONE", results);
+      jsonResponse(res, 200, results);
+    } catch (e) {
+      jsonResponse(res, 400, { ok: false, error: "Invalid JSON: " + e.message });
+    }
+  });
+}
+
+/**
  * Handle POST /api/syllabus — Add a new entry to syllabus.md
  * Request body: { topic, source, summary, keyPoints, gitHubLink, usedIn }
  */
@@ -10492,6 +10711,7 @@ window.__ADMIN_CONFIG = ${JSON.stringify({
       <a href="/identity" class="refresh" style="background:#1f6feb;">Identity</a>
       <a href="/v1/models" class="refresh" style="background:#1f6feb;">Agent Models</a>
       <a href="/api/v1/models" class="refresh" style="background:#1f6feb;">Provider Models</a>
+      <a href="javascript:fetch('/api/process-notes',{method:'POST'}).then(r=>r.json()).then(d=>alert('OK: notes='+d.noteCount+' hash='+d.hash))" class="refresh" style="background:#da3633;">Process Notes ▶</a>
       <a href="/" class="refresh" style="background:#6e40c9;">Main Dashboard</a>
     </div>
   </div>
@@ -12664,7 +12884,8 @@ async function init() {
   initCache();
   log("INFO", "CACHE_READY", { dir: CACHE_DIR, ttl: CACHE_TTL + "ms" });
 
-  // ── Startup: Note Store (single server module)
+  // ── Startup: Note Store + Skills + Syllabus (Unified Process) ──
+  // "নোট প্রসেস" = note init → skills download → syllabus hash update
   try {
     const { initNoteStore } = require("./note-store.js");
     const noteResult = initNoteStore();
@@ -12673,14 +12894,39 @@ async function init() {
   } catch (err) {
     log("WARN", "NOTE_STORE_INIT_FAILED", { error: err.message });
   }
+
+  // Skills & Instructions Download (triggered by note process)
   if (GIT_SKILLS_URL || GIT_INSTRUCTIONS_URL) {
     log("INFO", "GIT_DOWNLOAD_START", {
       skills: GIT_SKILLS_URL || "none",
       instructions: GIT_INSTRUCTIONS_URL || "none",
     });
-    Promise.all([loadSkills(), loadInstructions()]).then(() =>
-      log("INFO", "GIT_DOWNLOAD_DONE", {}),
-    );
+    Promise.all([loadSkills(), loadInstructions()])
+      .then(() => {
+        log("INFO", "GIT_DOWNLOAD_DONE", {});
+        // After skills download, update syllabus hash (integrity check)
+        const hash = updateSyllabusHash(path.resolve("."));
+        if (hash) {
+          log("INFO", "NOTE_PROCESS_COMPLETE", {
+            hash: hash.slice(0, 12) + "...",
+            noteInit: true,
+            skillsDownloaded: true,
+            syllabusHashed: true,
+          });
+        }
+      })
+      .catch((err) => {
+        log("WARN", "NOTE_PROCESS_INCOMPLETE", { error: err.message });
+      });
+  } else {
+    // No skills URL — still try to hash syllabus
+    const hash = updateSyllabusHash(path.resolve("."));
+    log("INFO", "NOTE_PROCESS_COMPLETE", {
+      hash: hash ? hash.slice(0, 12) + "..." : "none",
+      noteInit: true,
+      skillsDownloaded: false,
+      syllabusHashed: !!hash,
+    });
   }
 
   // ── Internal Watchdog: periodic health check (replaces external watchdog.sh) ──
@@ -12885,6 +13131,9 @@ async function init() {
     console.log("  POST /api/input          — Unified HTTP (handleMessage)");
     console.log(
       "  POST /api/workspace       Auto-generate SSOT for workspace\n",
+    );
+    console.log(
+      "  POST /api/process-notes   Note Init → Skills DL → Syllabus Hash\n",
     );
     console.log("[SSOT] CLIENT SSOT: set_working_dir call korlei");
     console.log("[SSOT] apnar client-er project folder-e");

@@ -101,7 +101,7 @@
 
 ## agent: doc-king
 - **name**: Documentation King - Halim
-- **model**: big-pickle
+- **model**: hy3-free
 - **role**: documentation
 - **expertise**: Documentation, API Specifications, README Writing, Code Comments, Technical Writing
 - **priority**: 5
@@ -120,7 +120,7 @@
 
 ## agent: qa-tyrant
 - **name**: Quality Tyrant - Mojnu
-- **model**: deepseek-v4-flash-free
+- **model**: nemotron-3-ultra-free
 - **role**: quality
 - **expertise**: Code Quality, Best Practices, Cross-verification, Final Consensus, Release Readiness
 - **priority**: 6
