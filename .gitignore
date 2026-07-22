@@ -1,0 +1,34 @@
+# ─��─ Environment ──────────────────────────────────────────
+.env                          # Actual secrets — use .env.example as template
+
+# ─── Dependencies ─────────────────────────────────────────
+node_modules/
+
+# ─── IDE / Editor ─────────────────────────────────────────
+.idea/
+.vscode/
+
+# ─── Mission Barisal Runtime ──────────────────────────────
+.zombiecoder/                 # SSOT, agents, sessions, memory
+.missionbarisal/              # Auto-generated config files
+cache/                        # Cache files
+data/                         # Runtime data (sessions, notes)
+logs/                         # Server logs
+sessions/                     # Session archives
+
+# ─── OS Artifacts ─────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# ─── Build / Test ─────────────────────────────────────────
+*.vsix
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ─── Personal ─────────────────────────────────────────────
+personal/
+notes/

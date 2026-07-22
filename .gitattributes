@@ -1,0 +1,14 @@
+# Auto-detect text files and set proper line endings
+* text=auto
+
+# JavaScript/Node
+*.js text eol=lf
+*.json text eol=lf
+
+# Markdown
+*.md text eol=lf
+
+# Config
+*.env.example text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
